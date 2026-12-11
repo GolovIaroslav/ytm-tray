@@ -12,7 +12,6 @@ import (
 	"image"
 	"image/color"
 	"image/png"
-	"io"
 	"log"
 	"math"
 	"net"
@@ -39,6 +38,7 @@ var (
 	cookieFile string
 	mpvSock    string
 	appSock    string
+	cacheDir   string
 )
 
 // What was playing last (from the browser or from mpv).
@@ -54,6 +54,7 @@ type app struct {
 	mu      sync.Mutex
 	browser *exec.Cmd
 	mpv     *exec.Cmd
+	sess    *session
 	last    track
 	seekTo  *track // apply this position once the browser player is ready
 
@@ -69,6 +70,7 @@ func main() {
 	cookieFile = filepath.Join(dataDir, "cookies.txt")
 	mpvSock = filepath.Join(dataDir, "mpv.sock")
 	appSock = filepath.Join(dataDir, "app.sock")
+	cacheDir = filepath.Join(home, ".cache/ytm-tray")
 	os.MkdirAll(profileDir, 0o700)
 
 	lf, err := os.OpenFile(filepath.Join(dataDir, "log.txt"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -101,7 +103,7 @@ func main() {
 	go func() { <-sig; systray.Quit() }()
 
 	A.last = loadLast()
-	startProxy()
+	clearCache()
 	systray.Run(onReady, onExit)
 }
 
@@ -159,8 +161,15 @@ func onReady() {
 		}
 	}()
 
-	// Fresh start: open the browser right away (on the last track, if any).
-	go A.openBrowser()
+	// Start: continue the last track in the background; the browser only
+	// opens on request (or on the very first run, to log in and pick music).
+	if A.last.ID != "" {
+		t := A.last
+		t.Playing = true
+		go A.startMpv(t)
+	} else {
+		go A.openBrowser()
+	}
 }
 
 func onExit() {
@@ -173,6 +182,7 @@ func onExit() {
 	saveLast(A.last)
 	A.mu.Unlock()
 	A.stopMpv()
+	os.RemoveAll(cacheDir)
 	A.mu.Lock()
 	if A.browser != nil && A.browser.Process != nil {
 		A.browser.Process.Signal(syscall.SIGTERM)
@@ -262,6 +272,7 @@ func (a *app) watchBrowser(done chan struct{}) {
 	defer tick.Stop()
 	n := 0
 	noPage := 0
+	prefetched := ""
 	for {
 		select {
 		case <-done:
@@ -304,6 +315,12 @@ func (a *app) watchBrowser(done chan struct{}) {
 			continue
 		}
 		if st.ID != "" && st.Ready {
+			if st.ID != prefetched {
+				prefetched = st.ID
+				// prefetch what the browser plays: closing the window then
+				// switches to mpv without waiting for a download
+				go fetchTrack(context.Background(), st.ID)
+			}
 			a.last = st.track
 			if n%5 == 0 {
 				go saveLast(st.track)
@@ -517,79 +534,89 @@ func ytdlPath() string {
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
-func (a *app) startMpv(t track) { a.startMpvTry(t, 0) }
+// One mpv run: the queue of track IDs and how far downloads/playback got.
+type session struct {
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	ctx    context.Context
 
-func (a *app) startMpvTry(t track, try int) {
+	mu      sync.Mutex
+	queue   []string // track IDs in play order
+	fetched bool     // queue fully fetched
+	dl      int      // files handed to mpv
+	pos     int      // mpv playlist-pos (-1 = nothing yet)
+
+	resetStart bool // set "start" back to none after the first file loads
+}
+
+const ahead = 2 // tracks downloaded in advance
+
+// Playback: our own downloader fetches the current track and keeps 2 more
+// ready on disk; mpv only plays local files (no 403s, almost no gaps).
+func (a *app) startMpv(t track) {
 	a.stopMpv()
-	ytdlOpts := "js-runtimes=node"
-	if fileExists(cookieFile) {
-		ytdlOpts += ",cookies=" + cookieFile
-	}
+	os.MkdirAll(cacheDir, 0o700)
 	args := []string{
-		"--no-config", "--no-video", "--vo=null", "--force-window=no", "--idle=no",
-		"--no-terminal", "--audio-display=no",
+		"--no-config", "--no-video", "--vo=null", "--force-window=no", "--idle=yes",
+		"--no-terminal", "--audio-display=no", "--ytdl=no",
 		"--input-ipc-server=" + mpvSock,
 		"--log-file=" + filepath.Join(dataDir, "mpv.log"),
-		"--http-proxy=" + proxyURL,
-		"--ytdl-format=bestaudio/best",
-		"--script-opts=ytdl_hook-ytdl_path=" + ytdlPath(),
-		"--ytdl-raw-options=" + ytdlOpts,
-		"--cache=yes", "--demuxer-max-bytes=8MiB", "--demuxer-max-back-bytes=2MiB",
 		"--title=YouTube Music",
 		// own name for PipeWire: otherwise WirePlumber restores the volume
 		// remembered for any old "mpv" stream (was 44%)
 		"--audio-client-name=ytm-tray",
-		fmt.Sprintf("--start=%d", int(math.Max(0, t.T-1))),
+	}
+	if !t.Playing {
+		args = append(args, "--pause")
 	}
 	args = append(args, mpvScriptArgs()...)
-	// Only the current track: starts in ~3s. The rest of the list is appended in background.
-	args = append(args, "https://music.youtube.com/watch?v="+t.ID)
 	cmd := exec.Command("mpv", args...)
 	if err := cmd.Start(); err != nil {
 		log.Println("mpv:", err)
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ss := &session{cmd: cmd, ctx: ctx, cancel: cancel, queue: []string{t.ID}, pos: -1}
 	a.mu.Lock()
 	a.mpv = cmd
+	a.sess = ss
+	a.last = t
 	a.mu.Unlock()
-	log.Println("mpv started", args)
+	log.Printf("mpv started for %s at %.0fs", t.ID, t.T)
 	a.setTitle("⏳ " + t.Title)
 	go func() {
-		started := time.Now()
 		cmd.Wait()
+		cancel()
 		a.mu.Lock()
 		if a.mpv == cmd {
 			a.mpv = nil
+			a.sess = nil
 			a.mu.Unlock()
-			// died right away (track failed to load) — try once more
-			if time.Since(started) < 20*time.Second && try < 1 {
-				log.Println("mpv exited early, retrying")
-				a.startMpvTry(t, try+1)
-				return
-			}
 			a.setTitle("Ничего не играет")
 		} else {
 			a.mu.Unlock()
 		}
 	}()
-	go a.mpvEvents(cmd, t.List)
+	go a.mpvEvents(ss)
 	// No playlist (single track): continue with its radio, like the site does.
 	q := t
 	if q.List == "" {
 		q.List = "RDAMVM" + t.ID
 	}
-	go a.appendQueue(cmd, q)
+	go a.fetchQueue(ss, q)
+	go a.downloader(ss, t)
 }
 
-// Fetch up to 100 tracks of the list and append those after the current one.
-func (a *app) appendQueue(cmd *exec.Cmd, t track) {
-	args := []string{"--no-warnings", "--js-runtimes", "node", "--proxy", proxyURL,
+// Fetch up to 100 tracks of the list and queue those after the current one.
+func (a *app) fetchQueue(ss *session, t track) {
+	defer func() { ss.mu.Lock(); ss.fetched = true; ss.mu.Unlock() }()
+	args := []string{"--no-warnings", "--js-runtimes", "node", "-4",
 		"--flat-playlist", "-I", "1:100", "--print", "id"}
 	if fileExists(cookieFile) {
 		args = append(args, "--cookies", cookieFile)
 	}
 	args = append(args, watchURL(t))
-	out, err := exec.Command(ytdlPath(), args...).Output()
+	out, err := exec.CommandContext(ss.ctx, ytdlPath(), args...).Output()
 	if err != nil {
 		log.Println("queue:", err)
 	}
@@ -601,87 +628,167 @@ func (a *app) appendQueue(cmd *exec.Cmd, t track) {
 			break
 		}
 	}
-	n := 0
+	ss.mu.Lock()
 	for _, id := range ids[start:] {
-		a.mu.Lock()
-		alive := a.mpv == cmd
-		a.mu.Unlock()
-		if !alive {
-			return
+		if id != t.ID {
+			ss.queue = append(ss.queue, id)
 		}
-		if id == t.ID {
-			continue
-		}
-		mpvSend("loadfile", "https://music.youtube.com/watch?v="+id, "append")
-		n++
 	}
-	log.Printf("queue: appended %d of %d", n, len(ids))
+	n := len(ss.queue) - 1
+	ss.mu.Unlock()
+	log.Printf("queue: %d tracks after current", n)
 }
 
-// Tiny CONNECT proxy that dials IPv4 only: YouTube stream URLs are bound to the
-// IPv4 address yt-dlp used, and ffmpeg in mpv would otherwise try IPv6 and get 403.
-var proxyURL string
-
-func startProxy() {
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		log.Println("proxy:", err)
-		return
-	}
-	proxyURL = "http://" + l.Addr().String()
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect {
-			// plain http (rare): forward
-			r.RequestURI = ""
-			tr := &http.Transport{}
-			tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
-			}
-			resp, err := tr.RoundTrip(r)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadGateway)
+func (a *app) downloader(ss *session, first track) {
+	for i := 0; ; {
+		if ss.ctx.Err() != nil {
+			return
+		}
+		ss.mu.Lock()
+		qlen, fetched, need := len(ss.queue), ss.fetched, ss.dl-1-ss.pos < ahead
+		var id string
+		if i < qlen {
+			id = ss.queue[i]
+		}
+		ss.mu.Unlock()
+		if i >= qlen {
+			if fetched {
 				return
 			}
-			defer resp.Body.Close()
-			for k, v := range resp.Header {
-				w.Header()[k] = v
+			time.Sleep(300 * time.Millisecond)
+			continue
+		}
+		if !need {
+			time.Sleep(300 * time.Millisecond)
+			continue
+		}
+		i++
+		t0 := time.Now()
+		path, title, err := fetchTrack(ss.ctx, id)
+		if err != nil {
+			log.Printf("download %s: %v", id, err)
+			continue
+		}
+		// mpv may still be starting: wait for its IPC socket
+		for k := 0; k < 100 && ss.ctx.Err() == nil; k++ {
+			if _, err := mpvSend("get_property", "idle-active"); err == nil {
+				break
 			}
-			w.WriteHeader(resp.StatusCode)
-			io.Copy(w, resp.Body)
-			return
+			time.Sleep(100 * time.Millisecond)
 		}
-		up, err := net.DialTimeout("tcp4", r.Host, 10*time.Second)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
+		opts := "force-media-title=" + mpvOptStr(title)
+		if i == 1 && first.T > 1 {
+			// global start for the first file only; reset on file-loaded
+			mpvSend("set_property", "start", fmt.Sprintf("%d", int(first.T-1)))
+			ss.mu.Lock()
+			ss.resetStart = true
+			ss.mu.Unlock()
 		}
-		hj, ok := w.(http.Hijacker)
-		if !ok {
-			up.Close()
-			return
+		if _, err := mpvSend("loadfile", path, "append-play", -1, opts); err != nil {
+			log.Println("loadfile:", err)
+			continue
 		}
-		c, buf, err := hj.Hijack()
-		if err != nil {
-			up.Close()
-			return
-		}
-		c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-		if buf.Reader.Buffered() > 0 {
-			b, _ := buf.Reader.Peek(buf.Reader.Buffered())
-			up.Write(b)
-		}
-		go func() { io.Copy(up, c); up.Close() }()
-		io.Copy(c, up)
-		c.Close()
-	})}
-	go srv.Serve(l)
+		ss.mu.Lock()
+		ss.dl++
+		ss.mu.Unlock()
+		log.Printf("ready %s in %.1fs: %s", id, time.Since(t0).Seconds(), title)
+	}
+}
+
+// Downloads shared between the browser prefetch and the mpv downloader:
+// each track is downloaded once; a second caller waits for the first.
+type dlEntry struct {
+	done        chan struct{}
+	path, title string
+	err         error
+}
+
+var (
+	dlMu sync.Mutex
+	dls  = map[string]*dlEntry{}
+)
+
+func fetchTrack(ctx context.Context, id string) (string, string, error) {
+	dlMu.Lock()
+	e, ok := dls[id]
+	if !ok {
+		e = &dlEntry{done: make(chan struct{})}
+		dls[id] = e
+		go func() {
+			e.path, e.title, e.err = download(context.Background(), id)
+			if e.err != nil {
+				dlMu.Lock()
+				delete(dls, id)
+				dlMu.Unlock()
+			}
+			close(e.done)
+		}()
+	}
+	dlMu.Unlock()
+	select {
+	case <-e.done:
+	case <-ctx.Done():
+		return "", "", ctx.Err()
+	}
+	if e.err == nil && !fileExists(e.path) {
+		dlMu.Lock()
+		delete(dls, id)
+		dlMu.Unlock()
+		return "", "", fmt.Errorf("file gone")
+	}
+	return e.path, e.title, e.err
+}
+
+func clearCache() {
+	dlMu.Lock()
+	dls = map[string]*dlEntry{}
+	dlMu.Unlock()
+	os.RemoveAll(cacheDir)
+	os.MkdirAll(cacheDir, 0o700)
+}
+
+// mpv option value that may contain commas/quotes: %len%text
+func mpvOptStr(s string) string { return fmt.Sprintf("%%%d%%%s", len(s), s) }
+
+func download(ctx context.Context, id string) (path, title string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	args := []string{"--no-warnings", "-q", "--no-progress", "--no-simulate",
+		"--js-runtimes", "node", "-4", "-f", "bestaudio/best",
+		"-o", filepath.Join(cacheDir, "%(id)s.%(ext)s"),
+		"-O", "%(artist,uploader|)s\t%(title)s",
+		"-O", "after_move:%(filepath)s"}
+	if fileExists(cookieFile) {
+		args = append(args, "--cookies", cookieFile)
+	}
+	args = append(args, "https://music.youtube.com/watch?v="+id)
+	out, err := exec.CommandContext(ctx, ytdlPath(), args...).Output()
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if err != nil || len(lines) < 2 {
+		return "", "", fmt.Errorf("yt-dlp: %v %q", err, out)
+	}
+	path = lines[len(lines)-1]
+	at := strings.SplitN(lines[0], "\t", 2)
+	title = at[len(at)-1]
+	if len(at) == 2 && at[0] != "" && !strings.Contains(title, at[0]) {
+		title = at[0] + " — " + title
+	}
+	if !fileExists(path) {
+		return "", "", fmt.Errorf("no file %s", path)
+	}
+	return path, title, nil
 }
 
 func (a *app) stopMpv() {
 	a.mu.Lock()
 	cmd := a.mpv
+	ss := a.sess
 	a.mpv = nil
+	a.sess = nil
 	a.mu.Unlock()
+	if ss != nil {
+		ss.cancel()
+	}
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
@@ -695,8 +802,8 @@ func (a *app) stopMpv() {
 	}
 }
 
-// Persistent IPC connection: titles, and reset --start after the first file.
-func (a *app) mpvEvents(cmd *exec.Cmd, _ string) {
+// Persistent IPC connection: titles and current playlist position.
+func (a *app) mpvEvents(ss *session) {
 	var c net.Conn
 	var err error
 	for i := 0; i < 50; i++ {
@@ -709,17 +816,12 @@ func (a *app) mpvEvents(cmd *exec.Cmd, _ string) {
 		return
 	}
 	defer c.Close()
+	go func() { <-ss.ctx.Done(); c.Close() }()
 	fmt.Fprintln(c, `{"command":["observe_property",1,"media-title"]}`)
+	fmt.Fprintln(c, `{"command":["observe_property",2,"playlist-pos"]}`)
 	sc := bufio.NewScanner(c)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	first := true
 	for sc.Scan() {
-		a.mu.Lock()
-		alive := a.mpv == cmd
-		a.mu.Unlock()
-		if !alive {
-			return
-		}
 		var ev struct {
 			Event string `json:"event"`
 			Name  string `json:"name"`
@@ -728,13 +830,29 @@ func (a *app) mpvEvents(cmd *exec.Cmd, _ string) {
 		if json.Unmarshal(sc.Bytes(), &ev) != nil {
 			continue
 		}
-		switch {
-		case ev.Event == "file-loaded" && first:
-			first = false
-			fmt.Fprintln(c, `{"command":["set_property","start","none"]}`)
-		case ev.Event == "property-change" && ev.Name == "media-title":
-			if s, ok := ev.Data.(string); ok && s != "" && !strings.HasPrefix(s, "watch?") {
+		if ev.Event == "file-loaded" {
+			ss.mu.Lock()
+			r := ss.resetStart
+			ss.resetStart = false
+			ss.mu.Unlock()
+			if r {
+				fmt.Fprintln(c, `{"command":["set_property","start","none"]}`)
+			}
+			continue
+		}
+		if ev.Event != "property-change" {
+			continue
+		}
+		switch ev.Name {
+		case "media-title":
+			if s, ok := ev.Data.(string); ok && s != "" && !strings.HasPrefix(s, "/") {
 				a.setTitle("♪ " + s)
+			}
+		case "playlist-pos":
+			if f, ok := ev.Data.(float64); ok {
+				ss.mu.Lock()
+				ss.pos = int(f)
+				ss.mu.Unlock()
 			}
 		}
 	}
@@ -780,7 +898,10 @@ func (a *app) mpvState() (track, bool) {
 	if r, err := mpvSend("get_property", "path"); err == nil {
 		var p string
 		json.Unmarshal(r, &p)
-		if u, err := url.Parse(p); err == nil {
+		if strings.HasPrefix(p, cacheDir) {
+			b := filepath.Base(p)
+			t.ID = strings.TrimSuffix(b, filepath.Ext(b))
+		} else if u, err := url.Parse(p); err == nil {
 			t.ID = u.Query().Get("v")
 			if l := u.Query().Get("list"); l != "" {
 				list = l
@@ -805,7 +926,7 @@ func (a *app) mpvState() (track, bool) {
 	if r, err := mpvSend("get_property", "media-title"); err == nil {
 		json.Unmarshal(r, &t.Title)
 	}
-	if strings.HasPrefix(t.Title, "watch?") {
+	if t.Title == "" || strings.HasPrefix(t.Title, "/") {
 		a.mu.Lock()
 		if a.last.ID == t.ID {
 			t.Title = a.last.Title
