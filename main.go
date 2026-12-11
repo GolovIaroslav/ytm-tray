@@ -1,6 +1,6 @@
-// ytm-tray: YouTube Music in the tray.
-// Browser window (Chromium --app) only for picking music; when it is closed,
-// playback continues in mpv (audio only) from the same track/position.
+// ytm-tray: YouTube Music in the system tray with a small memory footprint.
+// A Chromium --app window is used only to pick music; when it is closed,
+// playback continues in mpv (audio only) from the same track and position.
 package main
 
 import (
@@ -114,17 +114,17 @@ func onReady() {
 	systray.SetTooltip("YouTube Music")
 	systray.SetOnTapped(func() { go A.openBrowser() })
 
-	A.mTitle = systray.AddMenuItem("Ничего не играет", "")
+	A.mTitle = systray.AddMenuItem(tr("Nothing playing", "Ничего не играет"), "")
 	A.mTitle.Disable()
 	systray.AddSeparator()
-	A.mOpen = systray.AddMenuItem("Open browser", "Открыть окно YouTube Music")
-	A.mPause = systray.AddMenuItem("Пауза / играть", "")
-	A.mNext = systray.AddMenuItem("Следующий", "")
-	A.mPrev = systray.AddMenuItem("Предыдущий", "")
-	A.mLike = systray.AddMenuItem("❤ Лайк", "Лайк текущему треку (или 5 быстрых пауз)")
+	A.mOpen = systray.AddMenuItem(tr("Open browser", "Открыть браузер"), "YouTube Music")
+	A.mPause = systray.AddMenuItem(tr("Play / pause", "Пауза / играть"), "")
+	A.mNext = systray.AddMenuItem(tr("Next", "Следующий"), "")
+	A.mPrev = systray.AddMenuItem(tr("Previous", "Предыдущий"), "")
+	A.mLike = systray.AddMenuItem(tr("❤ Like", "❤ Лайк"), tr("Like the current track (or press pause 10 times in 10 s)", "Лайк текущему треку (или 10 нажатий паузы за 10 с)"))
 	systray.AddSeparator()
-	A.mAds = systray.AddMenuItemCheckbox("Автопропуск рекламы", "Глушить и проматывать рекламу в окне", loadSettings().AdSkip)
-	A.mQuit = systray.AddMenuItem("Выход", "")
+	A.mAds = systray.AddMenuItemCheckbox(tr("Skip ads", "Автопропуск рекламы"), tr("Mute and skip ads in the browser window", "Глушить и проматывать рекламу в окне"), loadSettings().AdSkip)
+	A.mQuit = systray.AddMenuItem(tr("Quit", "Выход"), "")
 
 	go func() {
 		for {
@@ -223,7 +223,7 @@ func (a *app) openBrowser() {
 	}
 	a.mu.Unlock()
 
-	cmd := exec.Command("chromium",
+	cmd := exec.Command(browserPath(),
 		"--user-data-dir="+profileDir,
 		"--app="+target,
 		fmt.Sprintf("--remote-debugging-port=%d", cdpPort),
@@ -254,7 +254,7 @@ func (a *app) openBrowser() {
 	if st.ID != "" && st.Playing {
 		a.startMpv(st)
 	} else {
-		a.setTitle("Ничего не играет")
+		a.setTitle(tr("Nothing playing", "Ничего не играет"))
 	}
 }
 
@@ -600,7 +600,7 @@ func (a *app) startMpv(t track) {
 			a.mpv = nil
 			a.sess = nil
 			a.mu.Unlock()
-			a.setTitle("Ничего не играет")
+			a.setTitle(tr("Nothing playing", "Ничего не играет"))
 		} else {
 			a.mu.Unlock()
 		}
@@ -618,8 +618,8 @@ func (a *app) startMpv(t track) {
 // Fetch up to 100 tracks of the list and queue those after the current one.
 func (a *app) fetchQueue(ss *session, t track) {
 	defer func() { ss.mu.Lock(); ss.fetched = true; ss.mu.Unlock() }()
-	args := []string{"--no-warnings", "--js-runtimes", "node", "-4",
-		"--flat-playlist", "-I", "1:100", "--print", "id"}
+	args := append([]string{"--no-warnings", "-4",
+		"--flat-playlist", "-I", "1:100", "--print", "id"}, jsRuntimeArgs()...)
 	if fileExists(cookieFile) {
 		args = append(args, "--cookies", cookieFile)
 	}
@@ -790,10 +790,11 @@ func download(ctx context.Context, id string) (path, title string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	args := []string{"--no-warnings", "-q", "--no-progress", "--no-simulate",
-		"--js-runtimes", "node", "-4", "-f", "bestaudio/best",
+		"-4", "-f", "bestaudio/best",
 		"-o", filepath.Join(cacheDir, "%(id)s.%(ext)s"),
 		"-O", "%(artist,uploader|)s\t%(title)s",
 		"-O", "after_move:%(filepath)s"}
+	args = append(args, jsRuntimeArgs()...)
 	if fileExists(cookieFile) {
 		args = append(args, "--cookies", cookieFile)
 	}
@@ -849,6 +850,11 @@ func (a *app) stopMpv() {
 	}
 }
 
+const (
+	likeGesture = 10               // pause/play presses...
+	likeWindow  = 10 * time.Second // ...within this time
+)
+
 // Persistent IPC connection: titles and current playlist position.
 func (a *app) mpvEvents(ss *session) {
 	var c net.Conn
@@ -868,6 +874,7 @@ func (a *app) mpvEvents(ss *session) {
 	fmt.Fprintln(c, `{"command":["observe_property",2,"playlist-pos"]}`)
 	fmt.Fprintln(c, `{"command":["observe_property",3,"pause"]}`)
 	var toggles []time.Time
+	var likedAt time.Time
 	pauseSeen := false
 	sc := bufio.NewScanner(c)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
@@ -895,18 +902,24 @@ func (a *app) mpvEvents(ss *session) {
 		}
 		switch ev.Name {
 		case "pause":
-			// 5 pause/play toggles within 3 s = like the current track
+			// pause/play pressed likeGesture times within likeWindow = like.
+			// After a like, presses are ignored for likeWindow, so pressing
+			// 11-12 times does not like twice.
 			if !pauseSeen { // first event is just the initial value
 				pauseSeen = true
 				continue
 			}
 			now := time.Now()
+			if now.Sub(likedAt) < likeWindow {
+				continue
+			}
 			toggles = append(toggles, now)
-			for len(toggles) > 0 && now.Sub(toggles[0]) > 3*time.Second {
+			for len(toggles) > 0 && now.Sub(toggles[0]) > likeWindow {
 				toggles = toggles[1:]
 			}
-			if len(toggles) >= 5 {
+			if len(toggles) >= likeGesture {
 				toggles = nil
+				likedAt = now
 				go func() {
 					time.Sleep(300 * time.Millisecond)
 					mpvSend("set_property", "pause", false)
@@ -1066,27 +1079,29 @@ func (a *app) setTitle(s string) {
 
 // ---------- icon ----------
 
+// Tray icon: white music note on a teal rounded square (own design).
 func makeIcon() []byte {
 	const n = 64
 	img := image.NewRGBA(image.Rect(0, 0, n, n))
-	red := color.RGBA{0xff, 0x00, 0x33, 0xff}
-	white := color.RGBA{0xff, 0xff, 0xff, 0xff}
-	c := float64(n) / 2
+	bg := color.RGBA{0x0f, 0x9d, 0x8a, 0xff}
+	fg := color.RGBA{0xff, 0xff, 0xff, 0xff}
+	in := func(x, y, x0, y0, x1, y1, r float64) bool { // rounded rect
+		cx := math.Max(x0+r, math.Min(x, x1-r))
+		cy := math.Max(y0+r, math.Min(y, y1-r))
+		return math.Hypot(x-cx, y-cy) <= r
+	}
 	for y := 0; y < n; y++ {
 		for x := 0; x < n; x++ {
-			dx, dy := float64(x)+0.5-c, float64(y)+0.5-c
-			d := math.Hypot(dx, dy)
-			switch {
-			case d <= 30 && d >= 20:
-				img.Set(x, y, red)
-			case d < 20:
-				// play triangle
-				px, py := float64(x)+0.5, float64(y)+0.5
-				if px >= 25 && px <= 43 && math.Abs(py-c) <= (43-px)*0.58 {
-					img.Set(x, y, white)
-				} else {
-					img.Set(x, y, red)
-				}
+			px, py := float64(x)+0.5, float64(y)+0.5
+			if !in(px, py, 2, 2, 62, 62, 14) {
+				continue
+			}
+			img.Set(x, y, bg)
+			head := math.Hypot((px-25)/9, (py-45)/7) <= 1        // note head
+			stem := px >= 31 && px <= 35 && py >= 14 && py <= 45 // stem
+			flag := px >= 35 && px <= 47 && py >= 14+(px-35)*0.5 && py <= 21+(px-35)*0.9
+			if head || stem || flag {
+				img.Set(x, y, fg)
 			}
 		}
 	}

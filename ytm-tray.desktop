@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=YouTube Music (tray)
+Comment=YouTube Music in the tray with low memory use
+Exec=ytm-tray
+Icon=ytm-tray
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=ytm-tray

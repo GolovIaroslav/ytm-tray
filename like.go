@@ -46,7 +46,7 @@ func readCookies() map[string]string {
 func likeTrack(id string) error {
 	ck := readCookies()
 	if ck["SAPISID"] == "" {
-		return fmt.Errorf("нет cookies входа: открой окно и войди в аккаунт")
+		return fmt.Errorf("no login cookies: open the browser window and sign in")
 	}
 	ts := fmt.Sprint(time.Now().Unix())
 	hash := func(name string) string {
@@ -66,7 +66,7 @@ func likeTrack(id string) error {
 	}
 	body, _ := json.Marshal(map[string]any{
 		"context": map[string]any{"client": map[string]any{
-			"clientName": "WEB_REMIX", "clientVersion": "1.20251201.01.00", "hl": "ru"}},
+			"clientName": "WEB_REMIX", "clientVersion": "1.20251201.01.00", "hl": "en"}},
 		"target": map[string]any{"videoId": id},
 	})
 	req, _ := http.NewRequest("POST", ytmOrigin+"/youtubei/v1/like/like?prettyPrint=false", bytes.NewReader(body))
