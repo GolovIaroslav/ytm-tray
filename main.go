@@ -1,0 +1,665 @@
+// ytm-tray: YouTube Music in the tray.
+// Browser window (Chromium --app) only for picking music; when it is closed,
+// playback continues in mpv (audio only) from the same track/position.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"fyne.io/systray"
+	"github.com/gorilla/websocket"
+)
+
+const cdpPort = 9333
+
+var (
+	dataDir    string
+	profileDir string
+	cookieFile string
+	mpvSock    string
+	appSock    string
+)
+
+// What was playing last (from the browser or from mpv).
+type track struct {
+	ID      string  `json:"id"`
+	List    string  `json:"list"`
+	T       float64 `json:"t"`
+	Playing bool    `json:"playing"`
+	Title   string  `json:"title"`
+}
+
+type app struct {
+	mu      sync.Mutex
+	browser *exec.Cmd
+	mpv     *exec.Cmd
+	last    track
+	seekTo  *track // apply this position once the browser player is ready
+
+	mTitle, mOpen, mPause, mNext, mPrev, mQuit *systray.MenuItem
+}
+
+var A = &app{}
+
+func main() {
+	home, _ := os.UserHomeDir()
+	dataDir = filepath.Join(home, ".local/share/ytm-tray")
+	profileDir = filepath.Join(dataDir, "profile")
+	cookieFile = filepath.Join(dataDir, "cookies.txt")
+	mpvSock = filepath.Join(dataDir, "mpv.sock")
+	appSock = filepath.Join(dataDir, "app.sock")
+	os.MkdirAll(profileDir, 0o700)
+
+	lf, err := os.OpenFile(filepath.Join(dataDir, "log.txt"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err == nil {
+		log.SetOutput(lf)
+	}
+
+	// Single instance: a second launch just opens the browser window.
+	if c, err := net.Dial("unix", appSock); err == nil {
+		c.Write([]byte("open\n"))
+		c.Close()
+		return
+	}
+	os.Remove(appSock)
+	if l, err := net.Listen("unix", appSock); err == nil {
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+				go A.openBrowser()
+			}
+		}()
+	}
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() { <-sig; systray.Quit() }()
+
+	systray.Run(onReady, onExit)
+}
+
+func onReady() {
+	systray.SetIcon(makeIcon())
+	systray.SetTitle("YouTube Music")
+	systray.SetTooltip("YouTube Music")
+	systray.SetOnTapped(func() { go A.openBrowser() })
+
+	A.mTitle = systray.AddMenuItem("Ничего не играет", "")
+	A.mTitle.Disable()
+	systray.AddSeparator()
+	A.mOpen = systray.AddMenuItem("Open browser", "Открыть окно YouTube Music")
+	A.mPause = systray.AddMenuItem("Пауза / играть", "")
+	A.mNext = systray.AddMenuItem("Следующий", "")
+	A.mPrev = systray.AddMenuItem("Предыдущий", "")
+	systray.AddSeparator()
+	A.mQuit = systray.AddMenuItem("Выход", "")
+
+	go func() {
+		for {
+			select {
+			case <-A.mOpen.ClickedCh:
+				go A.openBrowser()
+			case <-A.mPause.ClickedCh:
+				A.control("cycle", "pause", `movie_player.getPlayerState()==1?movie_player.pauseVideo():movie_player.playVideo()`)
+			case <-A.mNext.ClickedCh:
+				A.control("playlist-next", "", `movie_player.nextVideo()`)
+			case <-A.mPrev.ClickedCh:
+				A.control("playlist-prev", "", `movie_player.previousVideo()`)
+			case <-A.mQuit.ClickedCh:
+				systray.Quit()
+				return
+			}
+		}
+	}()
+
+	// Fresh start: open the browser right away.
+	go A.openBrowser()
+}
+
+func onExit() {
+	A.stopMpv()
+	A.mu.Lock()
+	if A.browser != nil && A.browser.Process != nil {
+		A.browser.Process.Signal(syscall.SIGTERM)
+	}
+	A.mu.Unlock()
+	os.Remove(appSock)
+}
+
+// ---------- browser side ----------
+
+func (a *app) openBrowser() {
+	a.mu.Lock()
+	if a.browser != nil {
+		a.mu.Unlock()
+		cdpEval(`window.focus()`) // already open; best effort
+		cdpCmd("Page.bringToFront", nil)
+		return
+	}
+	a.mu.Unlock()
+
+	// Take over from mpv: remember where it was, then stop it.
+	target := "https://music.youtube.com/"
+	if st, ok := a.mpvState(); ok && st.ID != "" {
+		a.mu.Lock()
+		a.last = st
+		a.mu.Unlock()
+	}
+	a.stopMpv()
+	a.mu.Lock()
+	if a.last.ID != "" {
+		target = watchURL(a.last)
+		t := a.last
+		a.seekTo = &t
+	}
+	a.mu.Unlock()
+
+	cmd := exec.Command("chromium",
+		"--user-data-dir="+profileDir,
+		"--app="+target,
+		fmt.Sprintf("--remote-debugging-port=%d", cdpPort),
+		"--remote-allow-origins=http://127.0.0.1",
+		"--password-store=basic",
+		"--no-first-run", "--no-default-browser-check",
+		"--autoplay-policy=no-user-gesture-required",
+		"--class=ytm-tray",
+	)
+	if err := cmd.Start(); err != nil {
+		log.Println("chromium:", err)
+		return
+	}
+	a.mu.Lock()
+	a.browser = cmd
+	a.mu.Unlock()
+	log.Println("browser started", target)
+
+	done := make(chan struct{})
+	go func() { cmd.Wait(); close(done) }()
+	a.watchBrowser(done)
+
+	a.mu.Lock()
+	a.browser = nil
+	st := a.last
+	a.mu.Unlock()
+	log.Printf("browser closed, last=%+v", st)
+	if st.ID != "" && st.Playing {
+		a.startMpv(st)
+	} else {
+		a.setTitle("Ничего не играет")
+	}
+}
+
+const stateJS = `(()=>{try{
+ const p=document.querySelector('#movie_player'); const v=document.querySelector('video');
+ const u=new URL(location.href);
+ let id=u.searchParams.get('v')||'', list=u.searchParams.get('list')||'';
+ let t=v?v.currentTime:0, playing=v?!v.paused:false, ready=false;
+ if(p&&p.getVideoData){const d=p.getVideoData(); if(d&&d.video_id){id=d.video_id; ready=true;}
+   const pl=p.getPlaylistId&&p.getPlaylistId(); if(pl) list=pl;
+   t=p.getCurrentTime(); playing=p.getPlayerState()==1;}
+ const title=[document.querySelector('ytmusic-player-bar .title')?.textContent,
+   document.querySelector('ytmusic-player-bar .byline')?.textContent?.split('•')[0]].filter(Boolean).join(' — ').trim();
+ return JSON.stringify({id,list,t,playing,title,ready});
+}catch(e){return JSON.stringify({err:String(e)})}})()`
+
+func (a *app) watchBrowser(done chan struct{}) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	n := 0
+	noPage := 0
+	for {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+		}
+		n++
+		if _, err := findPage(); err != nil {
+			// window closed but chromium lingering in background?
+			if n > 10 {
+				noPage++
+				if noPage >= 3 {
+					a.mu.Lock()
+					if a.browser != nil && a.browser.Process != nil {
+						a.browser.Process.Signal(syscall.SIGTERM)
+					}
+					a.mu.Unlock()
+				}
+			}
+			continue
+		}
+		noPage = 0
+		raw, err := cdpEval(stateJS)
+		if err != nil {
+			continue
+		}
+		var st struct {
+			track
+			Ready bool `json:"ready"`
+		}
+		if json.Unmarshal([]byte(raw), &st) != nil {
+			continue
+		}
+		a.mu.Lock()
+		if s := a.seekTo; s != nil && st.Ready && st.ID == s.ID {
+			a.seekTo = nil
+			a.mu.Unlock()
+			cdpEval(fmt.Sprintf(`movie_player.seekTo(%f,true);movie_player.playVideo()`, s.T))
+			continue
+		}
+		if st.ID != "" && st.Ready {
+			a.last = st.track
+		}
+		a.mu.Unlock()
+		if st.Title != "" {
+			a.setTitle(st.Title)
+		}
+		if n%15 == 1 {
+			saveCookies()
+		}
+	}
+}
+
+func watchURL(t track) string {
+	q := url.Values{}
+	q.Set("v", t.ID)
+	if t.List != "" {
+		q.Set("list", t.List)
+	}
+	return "https://music.youtube.com/watch?" + q.Encode()
+}
+
+// ---------- Chrome DevTools Protocol (tiny client) ----------
+
+func findPage() (string, error) {
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", cdpPort))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var ts []struct{ Type, URL, WebSocketDebuggerURL string }
+	if err := json.NewDecoder(resp.Body).Decode(&ts); err != nil {
+		return "", err
+	}
+	for _, t := range ts {
+		if t.Type == "page" && strings.Contains(t.URL, "music.youtube.com") {
+			return t.WebSocketDebuggerURL, nil
+		}
+	}
+	for _, t := range ts {
+		if t.Type == "page" && !strings.HasPrefix(t.URL, "devtools://") {
+			return t.WebSocketDebuggerURL, nil
+		}
+	}
+	return "", fmt.Errorf("no page")
+}
+
+var (
+	cdpMu   sync.Mutex
+	cdpConn *websocket.Conn
+	cdpWS   string
+	cdpID   int
+)
+
+func cdpCmd(method string, params any) (json.RawMessage, error) {
+	ws, err := findPage()
+	if err != nil {
+		return nil, err
+	}
+	cdpMu.Lock()
+	defer cdpMu.Unlock()
+	if cdpConn == nil || cdpWS != ws {
+		if cdpConn != nil {
+			cdpConn.Close()
+		}
+		d := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
+		c, _, err := d.Dial(ws, http.Header{"Origin": {"http://127.0.0.1"}})
+		if err != nil {
+			cdpConn = nil
+			return nil, err
+		}
+		cdpConn, cdpWS = c, ws
+	}
+	cdpID++
+	id := cdpID
+	if params == nil {
+		params = map[string]any{}
+	}
+	cdpConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	cdpConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err := cdpConn.WriteJSON(map[string]any{"id": id, "method": method, "params": params}); err != nil {
+		cdpConn.Close()
+		cdpConn = nil
+		return nil, err
+	}
+	for {
+		var m struct {
+			ID     int             `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  json.RawMessage `json:"error"`
+		}
+		if err := cdpConn.ReadJSON(&m); err != nil {
+			cdpConn.Close()
+			cdpConn = nil
+			return nil, err
+		}
+		if m.ID == id {
+			if len(m.Error) > 0 {
+				return nil, fmt.Errorf("cdp: %s", m.Error)
+			}
+			return m.Result, nil
+		}
+	}
+}
+
+func cdpEval(js string) (string, error) {
+	r, err := cdpCmd("Runtime.evaluate", map[string]any{"expression": js, "returnByValue": true})
+	if err != nil {
+		return "", err
+	}
+	var v struct {
+		Result struct {
+			Value any `json:"value"`
+		} `json:"result"`
+	}
+	json.Unmarshal(r, &v)
+	s, _ := v.Result.Value.(string)
+	return s, nil
+}
+
+// Export youtube/google cookies of the app profile to a Netscape cookies.txt for yt-dlp.
+func saveCookies() {
+	r, err := cdpCmd("Network.getAllCookies", nil)
+	if err != nil {
+		return
+	}
+	var v struct {
+		Cookies []struct {
+			Name, Value, Domain, Path string
+			Expires                   float64
+			Secure, Session           bool
+		} `json:"cookies"`
+	}
+	if json.Unmarshal(r, &v) != nil || len(v.Cookies) == 0 {
+		return
+	}
+	var b bytes.Buffer
+	b.WriteString("# Netscape HTTP Cookie File\n")
+	for _, c := range v.Cookies {
+		if !strings.Contains(c.Domain, "youtube.com") && !strings.Contains(c.Domain, "google.com") {
+			continue
+		}
+		sub := "FALSE"
+		if strings.HasPrefix(c.Domain, ".") {
+			sub = "TRUE"
+		}
+		sec := "FALSE"
+		if c.Secure {
+			sec = "TRUE"
+		}
+		exp := int64(0)
+		if !c.Session && c.Expires > 0 {
+			exp = int64(c.Expires)
+		}
+		fmt.Fprintf(&b, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n", c.Domain, sub, c.Path, sec, exp, c.Name, c.Value)
+	}
+	tmp := cookieFile + ".tmp"
+	if os.WriteFile(tmp, b.Bytes(), 0o600) == nil {
+		os.Rename(tmp, cookieFile)
+	}
+}
+
+// ---------- mpv side ----------
+
+func mpvScriptArgs() []string {
+	for _, p := range []string{"/usr/lib/mpv-mpris/mpris.so", "/etc/mpv/scripts/mpris.so", "/usr/share/mpv/scripts/mpris.so"} {
+		if _, err := os.Stat(p); err == nil {
+			return []string{"--script=" + p}
+		}
+	}
+	return nil
+}
+
+func (a *app) startMpv(t track) {
+	a.stopMpv()
+	ytdlOpts := "yes-playlist="
+	if _, err := os.Stat(cookieFile); err == nil {
+		ytdlOpts += ",cookies=" + cookieFile
+	}
+	args := []string{
+		"--no-config", "--no-video", "--vo=null", "--force-window=no", "--idle=no",
+		"--no-terminal", "--audio-display=no",
+		"--input-ipc-server=" + mpvSock,
+		"--ytdl-format=bestaudio/best",
+		"--ytdl-raw-options=" + ytdlOpts,
+		"--cache=yes", "--demuxer-max-bytes=8MiB", "--demuxer-max-back-bytes=2MiB",
+		"--title=YouTube Music",
+		fmt.Sprintf("--start=%d", int(math.Max(0, t.T-1))),
+	}
+	args = append(args, mpvScriptArgs()...)
+	args = append(args, watchURL(t))
+	cmd := exec.Command("mpv", args...)
+	if err := cmd.Start(); err != nil {
+		log.Println("mpv:", err)
+		return
+	}
+	a.mu.Lock()
+	a.mpv = cmd
+	a.mu.Unlock()
+	log.Println("mpv started", args)
+	a.setTitle("⏳ " + t.Title)
+	go func() {
+		cmd.Wait()
+		a.mu.Lock()
+		if a.mpv == cmd {
+			a.mpv = nil
+			a.mu.Unlock()
+			a.setTitle("Ничего не играет")
+		} else {
+			a.mu.Unlock()
+		}
+	}()
+	go a.mpvEvents(cmd, t.List)
+}
+
+func (a *app) stopMpv() {
+	a.mu.Lock()
+	cmd := a.mpv
+	a.mpv = nil
+	a.mu.Unlock()
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	mpvSend("quit")
+	done := make(chan struct{})
+	go func() { cmd.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cmd.Process.Kill()
+	}
+}
+
+// Persistent IPC connection: titles, and reset --start after the first file.
+func (a *app) mpvEvents(cmd *exec.Cmd, list string) {
+	var c net.Conn
+	var err error
+	for i := 0; i < 50; i++ {
+		if c, err = net.Dial("unix", mpvSock); err == nil {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	fmt.Fprintln(c, `{"command":["observe_property",1,"media-title"]}`)
+	sc := bufio.NewScanner(c)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	first := true
+	for sc.Scan() {
+		a.mu.Lock()
+		alive := a.mpv == cmd
+		a.mu.Unlock()
+		if !alive {
+			return
+		}
+		var ev struct {
+			Event string `json:"event"`
+			Name  string `json:"name"`
+			Data  any    `json:"data"`
+		}
+		if json.Unmarshal(sc.Bytes(), &ev) != nil {
+			continue
+		}
+		switch {
+		case ev.Event == "file-loaded" && first:
+			first = false
+			fmt.Fprintln(c, `{"command":["set_property","start","none"]}`)
+		case ev.Event == "property-change" && ev.Name == "media-title":
+			if s, ok := ev.Data.(string); ok && s != "" && !strings.HasPrefix(s, "watch?") {
+				a.setTitle("♪ " + s)
+			}
+		}
+	}
+}
+
+func mpvSend(args ...any) (json.RawMessage, error) {
+	c, err := net.DialTimeout("unix", mpvSock, time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(2 * time.Second))
+	b, _ := json.Marshal(map[string]any{"command": args, "request_id": 7})
+	c.Write(append(b, '\n'))
+	sc := bufio.NewScanner(c)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		var m struct {
+			RequestID int             `json:"request_id"`
+			Data      json.RawMessage `json:"data"`
+			Error     string          `json:"error"`
+		}
+		if json.Unmarshal(sc.Bytes(), &m) == nil && m.RequestID == 7 {
+			if m.Error != "success" {
+				return nil, fmt.Errorf("mpv: %s", m.Error)
+			}
+			return m.Data, nil
+		}
+	}
+	return nil, fmt.Errorf("mpv: no reply")
+}
+
+// Where mpv is now (to hand over to the browser).
+func (a *app) mpvState() (track, bool) {
+	a.mu.Lock()
+	running := a.mpv != nil
+	list := a.last.List
+	a.mu.Unlock()
+	if !running {
+		return track{}, false
+	}
+	var t track
+	if r, err := mpvSend("get_property", "path"); err == nil {
+		var p string
+		json.Unmarshal(r, &p)
+		if u, err := url.Parse(p); err == nil {
+			t.ID = u.Query().Get("v")
+			if l := u.Query().Get("list"); l != "" {
+				list = l
+			}
+		}
+	}
+	if r, err := mpvSend("get_property", "time-pos"); err == nil {
+		json.Unmarshal(r, &t.T)
+	}
+	if r, err := mpvSend("get_property", "pause"); err == nil {
+		var p bool
+		json.Unmarshal(r, &p)
+		t.Playing = !p
+	}
+	t.List = list
+	return t, t.ID != ""
+}
+
+func (a *app) control(mpvCmd, mpvArg, browserJS string) {
+	a.mu.Lock()
+	hasMpv, hasBrowser := a.mpv != nil, a.browser != nil
+	a.mu.Unlock()
+	if hasMpv {
+		if mpvArg != "" {
+			mpvSend(mpvCmd, mpvArg)
+		} else {
+			mpvSend(mpvCmd)
+		}
+	} else if hasBrowser {
+		cdpEval(browserJS)
+	}
+}
+
+func (a *app) setTitle(s string) {
+	if A.mTitle == nil {
+		return
+	}
+	if r := []rune(s); len(r) > 60 {
+		s = string(r[:60]) + "…"
+	}
+	A.mTitle.SetTitle(s)
+	systray.SetTooltip("YouTube Music\n" + s)
+}
+
+// ---------- icon ----------
+
+func makeIcon() []byte {
+	const n = 64
+	img := image.NewRGBA(image.Rect(0, 0, n, n))
+	red := color.RGBA{0xff, 0x00, 0x33, 0xff}
+	white := color.RGBA{0xff, 0xff, 0xff, 0xff}
+	c := float64(n) / 2
+	for y := 0; y < n; y++ {
+		for x := 0; x < n; x++ {
+			dx, dy := float64(x)+0.5-c, float64(y)+0.5-c
+			d := math.Hypot(dx, dy)
+			switch {
+			case d <= 30 && d >= 20:
+				img.Set(x, y, red)
+			case d < 20:
+				// play triangle
+				px, py := float64(x)+0.5, float64(y)+0.5
+				if px >= 25 && px <= 43 && math.Abs(py-c) <= (43-px)*0.58 {
+					img.Set(x, y, white)
+				} else {
+					img.Set(x, y, red)
+				}
+			}
+		}
+	}
+	var b bytes.Buffer
+	png.Encode(&b, img)
+	return b.Bytes()
+}
