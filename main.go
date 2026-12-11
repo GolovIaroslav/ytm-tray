@@ -100,6 +100,7 @@ func main() {
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() { <-sig; systray.Quit() }()
 
+	A.last = loadLast()
 	startProxy()
 	systray.Run(onReady, onExit)
 }
@@ -146,11 +147,31 @@ func onReady() {
 		}
 	}()
 
-	// Fresh start: open the browser right away.
+	// Remember the position while mpv plays (survives app restarts).
+	go func() {
+		for range time.Tick(10 * time.Second) {
+			if st, ok := A.mpvState(); ok {
+				A.mu.Lock()
+				A.last = st
+				A.mu.Unlock()
+				saveLast(st)
+			}
+		}
+	}()
+
+	// Fresh start: open the browser right away (on the last track, if any).
 	go A.openBrowser()
 }
 
 func onExit() {
+	if st, ok := A.mpvState(); ok {
+		A.mu.Lock()
+		A.last = st
+		A.mu.Unlock()
+	}
+	A.mu.Lock()
+	saveLast(A.last)
+	A.mu.Unlock()
 	A.stopMpv()
 	A.mu.Lock()
 	if A.browser != nil && A.browser.Process != nil {
@@ -284,6 +305,9 @@ func (a *app) watchBrowser(done chan struct{}) {
 		}
 		if st.ID != "" && st.Ready {
 			a.last = st.track
+			if n%5 == 0 {
+				go saveLast(st.track)
+			}
 		}
 		a.mu.Unlock()
 		if st.Title != "" {
@@ -493,7 +517,9 @@ func ytdlPath() string {
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
-func (a *app) startMpv(t track) {
+func (a *app) startMpv(t track) { a.startMpvTry(t, 0) }
+
+func (a *app) startMpvTry(t track, try int) {
 	a.stopMpv()
 	ytdlOpts := "js-runtimes=node"
 	if fileExists(cookieFile) {
@@ -503,6 +529,7 @@ func (a *app) startMpv(t track) {
 		"--no-config", "--no-video", "--vo=null", "--force-window=no", "--idle=no",
 		"--no-terminal", "--audio-display=no",
 		"--input-ipc-server=" + mpvSock,
+		"--log-file=" + filepath.Join(dataDir, "mpv.log"),
 		"--http-proxy=" + proxyURL,
 		"--ytdl-format=bestaudio/best",
 		"--script-opts=ytdl_hook-ytdl_path=" + ytdlPath(),
@@ -528,20 +555,30 @@ func (a *app) startMpv(t track) {
 	log.Println("mpv started", args)
 	a.setTitle("⏳ " + t.Title)
 	go func() {
+		started := time.Now()
 		cmd.Wait()
 		a.mu.Lock()
 		if a.mpv == cmd {
 			a.mpv = nil
 			a.mu.Unlock()
+			// died right away (track failed to load) — try once more
+			if time.Since(started) < 20*time.Second && try < 1 {
+				log.Println("mpv exited early, retrying")
+				a.startMpvTry(t, try+1)
+				return
+			}
 			a.setTitle("Ничего не играет")
 		} else {
 			a.mu.Unlock()
 		}
 	}()
 	go a.mpvEvents(cmd, t.List)
-	if t.List != "" {
-		go a.appendQueue(cmd, t)
+	// No playlist (single track): continue with its radio, like the site does.
+	q := t
+	if q.List == "" {
+		q.List = "RDAMVM" + t.ID
 	}
+	go a.appendQueue(cmd, q)
 }
 
 // Fetch up to 100 tracks of the list and append those after the current one.
@@ -752,14 +789,52 @@ func (a *app) mpvState() (track, bool) {
 	}
 	if r, err := mpvSend("get_property", "time-pos"); err == nil {
 		json.Unmarshal(r, &t.T)
+	} else {
+		// still loading: keep the known position instead of 0
+		a.mu.Lock()
+		if a.last.ID == t.ID {
+			t.T = a.last.T
+		}
+		a.mu.Unlock()
 	}
 	if r, err := mpvSend("get_property", "pause"); err == nil {
 		var p bool
 		json.Unmarshal(r, &p)
 		t.Playing = !p
 	}
+	if r, err := mpvSend("get_property", "media-title"); err == nil {
+		json.Unmarshal(r, &t.Title)
+	}
+	if strings.HasPrefix(t.Title, "watch?") {
+		a.mu.Lock()
+		if a.last.ID == t.ID {
+			t.Title = a.last.Title
+		}
+		a.mu.Unlock()
+	}
 	t.List = list
 	return t, t.ID != ""
+}
+
+func lastFile() string { return filepath.Join(dataDir, "last.json") }
+
+func saveLast(t track) {
+	if t.ID == "" {
+		return
+	}
+	b, _ := json.Marshal(t)
+	tmp := lastFile() + ".tmp"
+	if os.WriteFile(tmp, b, 0o600) == nil {
+		os.Rename(tmp, lastFile())
+	}
+}
+
+func loadLast() track {
+	var t track
+	if b, err := os.ReadFile(lastFile()); err == nil {
+		json.Unmarshal(b, &t)
+	}
+	return t
 }
 
 func (a *app) control(mpvCmd, mpvArg, browserJS string) {
