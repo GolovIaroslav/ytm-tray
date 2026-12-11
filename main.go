@@ -6,11 +6,13 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"log"
 	"math"
 	"net"
@@ -98,6 +100,7 @@ func main() {
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() { <-sig; systray.Quit() }()
 
+	startProxy()
 	systray.Run(onReady, onExit)
 }
 
@@ -435,7 +438,7 @@ func saveCookies() {
 // ---------- mpv side ----------
 
 func mpvScriptArgs() []string {
-	for _, p := range []string{"/usr/lib/mpv-mpris/mpris.so", "/etc/mpv/scripts/mpris.so", "/usr/share/mpv/scripts/mpris.so"} {
+	for _, p := range []string{filepath.Join(dataDir, "mpris/usr/lib/mpv-mpris/mpris.so"), "/usr/lib/mpv-mpris/mpris.so", "/etc/mpv/scripts/mpris.so", "/usr/share/mpv/scripts/mpris.so"} {
 		if _, err := os.Stat(p); err == nil {
 			return []string{"--script=" + p}
 		}
@@ -443,24 +446,36 @@ func mpvScriptArgs() []string {
 	return nil
 }
 
+func ytdlPath() string {
+	if p := filepath.Join(dataDir, "venv/bin/yt-dlp"); fileExists(p) {
+		return p
+	}
+	return "yt-dlp"
+}
+
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
 func (a *app) startMpv(t track) {
 	a.stopMpv()
-	ytdlOpts := "yes-playlist="
-	if _, err := os.Stat(cookieFile); err == nil {
+	ytdlOpts := "js-runtimes=node"
+	if fileExists(cookieFile) {
 		ytdlOpts += ",cookies=" + cookieFile
 	}
 	args := []string{
 		"--no-config", "--no-video", "--vo=null", "--force-window=no", "--idle=no",
 		"--no-terminal", "--audio-display=no",
 		"--input-ipc-server=" + mpvSock,
+		"--http-proxy=" + proxyURL,
 		"--ytdl-format=bestaudio/best",
+		"--script-opts=ytdl_hook-ytdl_path=" + ytdlPath(),
 		"--ytdl-raw-options=" + ytdlOpts,
 		"--cache=yes", "--demuxer-max-bytes=8MiB", "--demuxer-max-back-bytes=2MiB",
 		"--title=YouTube Music",
 		fmt.Sprintf("--start=%d", int(math.Max(0, t.T-1))),
 	}
 	args = append(args, mpvScriptArgs()...)
-	args = append(args, watchURL(t))
+	// Only the current track: starts in ~3s. The rest of the list is appended in background.
+	args = append(args, "https://music.youtube.com/watch?v="+t.ID)
 	cmd := exec.Command("mpv", args...)
 	if err := cmd.Start(); err != nil {
 		log.Println("mpv:", err)
@@ -483,6 +498,105 @@ func (a *app) startMpv(t track) {
 		}
 	}()
 	go a.mpvEvents(cmd, t.List)
+	if t.List != "" {
+		go a.appendQueue(cmd, t)
+	}
+}
+
+// Fetch up to 100 tracks of the list and append those after the current one.
+func (a *app) appendQueue(cmd *exec.Cmd, t track) {
+	args := []string{"--no-warnings", "--js-runtimes", "node", "--proxy", proxyURL,
+		"--flat-playlist", "-I", "1:100", "--print", "id"}
+	if fileExists(cookieFile) {
+		args = append(args, "--cookies", cookieFile)
+	}
+	args = append(args, watchURL(t))
+	out, err := exec.Command(ytdlPath(), args...).Output()
+	if err != nil {
+		log.Println("queue:", err)
+	}
+	ids := strings.Fields(string(out))
+	start := 0
+	for i, id := range ids {
+		if id == t.ID {
+			start = i + 1
+			break
+		}
+	}
+	n := 0
+	for _, id := range ids[start:] {
+		a.mu.Lock()
+		alive := a.mpv == cmd
+		a.mu.Unlock()
+		if !alive {
+			return
+		}
+		if id == t.ID {
+			continue
+		}
+		mpvSend("loadfile", "https://music.youtube.com/watch?v="+id, "append")
+		n++
+	}
+	log.Printf("queue: appended %d of %d", n, len(ids))
+}
+
+// Tiny CONNECT proxy that dials IPv4 only: YouTube stream URLs are bound to the
+// IPv4 address yt-dlp used, and ffmpeg in mpv would otherwise try IPv6 and get 403.
+var proxyURL string
+
+func startProxy() {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		log.Println("proxy:", err)
+		return
+	}
+	proxyURL = "http://" + l.Addr().String()
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			// plain http (rare): forward
+			r.RequestURI = ""
+			tr := &http.Transport{}
+			tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
+			}
+			resp, err := tr.RoundTrip(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			for k, v := range resp.Header {
+				w.Header()[k] = v
+			}
+			w.WriteHeader(resp.StatusCode)
+			io.Copy(w, resp.Body)
+			return
+		}
+		up, err := net.DialTimeout("tcp4", r.Host, 10*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			up.Close()
+			return
+		}
+		c, buf, err := hj.Hijack()
+		if err != nil {
+			up.Close()
+			return
+		}
+		c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		if buf.Reader.Buffered() > 0 {
+			b, _ := buf.Reader.Peek(buf.Reader.Buffered())
+			up.Write(b)
+		}
+		go func() { io.Copy(up, c); up.Close() }()
+		io.Copy(c, up)
+		c.Close()
+	})}
+	go srv.Serve(l)
 }
 
 func (a *app) stopMpv() {
@@ -504,7 +618,7 @@ func (a *app) stopMpv() {
 }
 
 // Persistent IPC connection: titles, and reset --start after the first file.
-func (a *app) mpvEvents(cmd *exec.Cmd, list string) {
+func (a *app) mpvEvents(cmd *exec.Cmd, _ string) {
 	var c net.Conn
 	var err error
 	for i := 0; i < 50; i++ {
