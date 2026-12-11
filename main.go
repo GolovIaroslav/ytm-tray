@@ -58,7 +58,7 @@ type app struct {
 	last    track
 	seekTo  *track // apply this position once the browser player is ready
 
-	mTitle, mOpen, mPause, mNext, mPrev, mAds, mQuit *systray.MenuItem
+	mTitle, mOpen, mPause, mNext, mPrev, mLike, mAds, mQuit *systray.MenuItem
 }
 
 var A = &app{}
@@ -121,6 +121,7 @@ func onReady() {
 	A.mPause = systray.AddMenuItem("Пауза / играть", "")
 	A.mNext = systray.AddMenuItem("Следующий", "")
 	A.mPrev = systray.AddMenuItem("Предыдущий", "")
+	A.mLike = systray.AddMenuItem("❤ Лайк", "Лайк текущему треку (или 5 быстрых пауз)")
 	systray.AddSeparator()
 	A.mAds = systray.AddMenuItemCheckbox("Автопропуск рекламы", "Глушить и проматывать рекламу в окне", loadSettings().AdSkip)
 	A.mQuit = systray.AddMenuItem("Выход", "")
@@ -136,6 +137,8 @@ func onReady() {
 				A.control("playlist-next", "", `movie_player.nextVideo()`)
 			case <-A.mPrev.ClickedCh:
 				A.control("playlist-prev", "", `movie_player.previousVideo()`)
+			case <-A.mLike.ClickedCh:
+				go A.likeCurrent()
 			case <-A.mAds.ClickedCh:
 				if A.mAds.Checked() {
 					A.mAds.Uncheck()
@@ -863,6 +866,9 @@ func (a *app) mpvEvents(ss *session) {
 	go func() { <-ss.ctx.Done(); c.Close() }()
 	fmt.Fprintln(c, `{"command":["observe_property",1,"media-title"]}`)
 	fmt.Fprintln(c, `{"command":["observe_property",2,"playlist-pos"]}`)
+	fmt.Fprintln(c, `{"command":["observe_property",3,"pause"]}`)
+	var toggles []time.Time
+	pauseSeen := false
 	sc := bufio.NewScanner(c)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
 	for sc.Scan() {
@@ -888,6 +894,25 @@ func (a *app) mpvEvents(ss *session) {
 			continue
 		}
 		switch ev.Name {
+		case "pause":
+			// 5 pause/play toggles within 3 s = like the current track
+			if !pauseSeen { // first event is just the initial value
+				pauseSeen = true
+				continue
+			}
+			now := time.Now()
+			toggles = append(toggles, now)
+			for len(toggles) > 0 && now.Sub(toggles[0]) > 3*time.Second {
+				toggles = toggles[1:]
+			}
+			if len(toggles) >= 5 {
+				toggles = nil
+				go func() {
+					time.Sleep(300 * time.Millisecond)
+					mpvSend("set_property", "pause", false)
+					a.likeCurrent()
+				}()
+			}
 		case "media-title":
 			if s, ok := ev.Data.(string); ok && s != "" && !strings.HasPrefix(s, "/") {
 				a.setTitle("♪ " + s)
