@@ -70,7 +70,8 @@ func main() {
 	cookieFile = filepath.Join(dataDir, "cookies.txt")
 	mpvSock = filepath.Join(dataDir, "mpv.sock")
 	appSock = filepath.Join(dataDir, "app.sock")
-	cacheDir = filepath.Join(home, ".cache/ytm-tray")
+	// /tmp is tmpfs (RAM): no SSD writes; only ~4 small files live there
+	cacheDir = filepath.Join(os.TempDir(), fmt.Sprintf("ytm-tray-%d", os.Getuid()))
 	os.MkdirAll(profileDir, 0o700)
 
 	lf, err := os.OpenFile(filepath.Join(dataDir, "log.txt"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -316,6 +317,9 @@ func (a *app) watchBrowser(done chan struct{}) {
 		}
 		if st.ID != "" && st.Ready {
 			if st.ID != prefetched {
+				if prefetched != "" {
+					dropID(prefetched) // browser moved on: old prefetch not needed
+				}
 				prefetched = st.ID
 				// prefetch what the browser plays: closing the window then
 				// switches to mpv without waiting for a download
@@ -546,7 +550,8 @@ type session struct {
 	dl      int      // files handed to mpv
 	pos     int      // mpv playlist-pos (-1 = nothing yet)
 
-	resetStart bool // set "start" back to none after the first file loads
+	resetStart bool     // set "start" back to none after the first file loads
+	files      []string // local file per mpv playlist index ("" = deleted)
 }
 
 const ahead = 2 // tracks downloaded in advance
@@ -690,6 +695,7 @@ func (a *app) downloader(ss *session, first track) {
 		}
 		ss.mu.Lock()
 		ss.dl++
+		ss.files = append(ss.files, path)
 		ss.mu.Unlock()
 		log.Printf("ready %s in %.1fs: %s", id, time.Since(t0).Seconds(), title)
 	}
@@ -737,6 +743,33 @@ func fetchTrack(ctx context.Context, id string) (string, string, error) {
 		return "", "", fmt.Errorf("file gone")
 	}
 	return e.path, e.title, e.err
+}
+
+// Delete a downloaded track (and forget it so it can be fetched again).
+func dropFile(path string) {
+	os.Remove(path)
+	dlMu.Lock()
+	for id, e := range dls {
+		if e.path == path {
+			delete(dls, id)
+		}
+	}
+	dlMu.Unlock()
+}
+
+func dropID(id string) {
+	dlMu.Lock()
+	e, ok := dls[id]
+	dlMu.Unlock()
+	if !ok {
+		return
+	}
+	go func() {
+		<-e.done // if still downloading, delete once finished
+		if e.path != "" {
+			dropFile(e.path)
+		}
+	}()
 }
 
 func clearCache() {
@@ -788,6 +821,17 @@ func (a *app) stopMpv() {
 	a.mu.Unlock()
 	if ss != nil {
 		ss.cancel()
+		ss.mu.Lock()
+		var drop []string
+		for i, f := range ss.files {
+			if f != "" && i != ss.pos { // current one is what the browser will play
+				drop = append(drop, f)
+			}
+		}
+		ss.mu.Unlock()
+		for _, f := range drop {
+			dropFile(f)
+		}
 	}
 	if cmd == nil || cmd.Process == nil {
 		return
@@ -852,7 +896,18 @@ func (a *app) mpvEvents(ss *session) {
 			if f, ok := ev.Data.(float64); ok {
 				ss.mu.Lock()
 				ss.pos = int(f)
+				// keep previous, current and the ones ahead; delete older
+				var drop []string
+				for i := 0; i < ss.pos-1 && i < len(ss.files); i++ {
+					if ss.files[i] != "" {
+						drop = append(drop, ss.files[i])
+						ss.files[i] = ""
+					}
+				}
 				ss.mu.Unlock()
+				for _, f := range drop {
+					dropFile(f)
+				}
 			}
 		}
 	}
