@@ -57,7 +57,7 @@ type app struct {
 	last    track
 	seekTo  *track // apply this position once the browser player is ready
 
-	mTitle, mOpen, mPause, mNext, mPrev, mQuit *systray.MenuItem
+	mTitle, mOpen, mPause, mNext, mPrev, mAds, mQuit *systray.MenuItem
 }
 
 var A = &app{}
@@ -118,6 +118,7 @@ func onReady() {
 	A.mNext = systray.AddMenuItem("Следующий", "")
 	A.mPrev = systray.AddMenuItem("Предыдущий", "")
 	systray.AddSeparator()
+	A.mAds = systray.AddMenuItemCheckbox("Автопропуск рекламы", "Глушить и проматывать рекламу в окне", loadSettings().AdSkip)
 	A.mQuit = systray.AddMenuItem("Выход", "")
 
 	go func() {
@@ -131,6 +132,13 @@ func onReady() {
 				A.control("playlist-next", "", `movie_player.nextVideo()`)
 			case <-A.mPrev.ClickedCh:
 				A.control("playlist-prev", "", `movie_player.previousVideo()`)
+			case <-A.mAds.ClickedCh:
+				if A.mAds.Checked() {
+					A.mAds.Uncheck()
+				} else {
+					A.mAds.Check()
+				}
+				saveSettings(settings{AdSkip: A.mAds.Checked()})
 			case <-A.mQuit.ClickedCh:
 				systray.Quit()
 				return
@@ -255,6 +263,7 @@ func (a *app) watchBrowser(done chan struct{}) {
 			continue
 		}
 		noPage = 0
+		cdpEval(fmt.Sprintf("window.__ytmAdSkip=%v;", a.mAds != nil && a.mAds.Checked()) + adSkipJS)
 		raw, err := cdpEval(stateJS)
 		if err != nil {
 			continue
@@ -284,6 +293,35 @@ func (a *app) watchBrowser(done chan struct{}) {
 			saveCookies()
 		}
 	}
+}
+
+// Installed once per page load: every 250ms, while an ad shows, mute it,
+// jump to its end and press "Skip". Controlled by window.__ytmAdSkip.
+const adSkipJS = `(()=>{if(window.__ytmAdInstalled)return;window.__ytmAdInstalled=true;
+setInterval(()=>{const p=document.querySelector('#movie_player');const v=p&&p.querySelector('video');if(!p||!v)return;
+ const ad=p.classList.contains('ad-showing')||p.classList.contains('ad-interrupting');
+ if(ad&&window.__ytmAdSkip){
+  if(!v.muted){v.muted=true;window.__ytmAdMuted=true;}
+  if(isFinite(v.duration)&&v.duration>0&&v.currentTime<v.duration-0.3)v.currentTime=v.duration-0.1;
+  document.querySelectorAll('.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button').forEach(b=>b.click());
+ }else if(!ad&&window.__ytmAdMuted){v.muted=false;window.__ytmAdMuted=false;}
+},250);})();`
+
+type settings struct {
+	AdSkip bool `json:"adskip"`
+}
+
+func loadSettings() settings {
+	st := settings{AdSkip: true}
+	if b, err := os.ReadFile(filepath.Join(dataDir, "settings.json")); err == nil {
+		json.Unmarshal(b, &st)
+	}
+	return st
+}
+
+func saveSettings(st settings) {
+	b, _ := json.Marshal(st)
+	os.WriteFile(filepath.Join(dataDir, "settings.json"), b, 0o600)
 }
 
 func watchURL(t track) string {
@@ -471,6 +509,9 @@ func (a *app) startMpv(t track) {
 		"--ytdl-raw-options=" + ytdlOpts,
 		"--cache=yes", "--demuxer-max-bytes=8MiB", "--demuxer-max-back-bytes=2MiB",
 		"--title=YouTube Music",
+		// own name for PipeWire: otherwise WirePlumber restores the volume
+		// remembered for any old "mpv" stream (was 44%)
+		"--audio-client-name=ytm-tray",
 		fmt.Sprintf("--start=%d", int(math.Max(0, t.T-1))),
 	}
 	args = append(args, mpvScriptArgs()...)
