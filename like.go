@@ -10,7 +10,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 )
@@ -89,13 +88,6 @@ func rateTrack(id, action string) error {
 	return nil
 }
 
-func playSound(name string) {
-	p := "/usr/share/sounds/freedesktop/stereo/" + name + ".oga"
-	if exec.Command("pw-play", p).Start() != nil {
-		exec.Command("paplay", p).Start()
-	}
-}
-
 func (a *app) currentID() string {
 	if st, ok := a.mpvState(); ok {
 		return st.ID
@@ -118,7 +110,7 @@ func (a *app) dislikeCurrent() {
 		return
 	}
 	log.Printf("disliked %s", id)
-	playSound("complete")
+	playDislike()
 	commands["next"]()
 }
 
