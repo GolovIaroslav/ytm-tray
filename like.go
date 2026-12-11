@@ -41,9 +41,10 @@ func readCookies() map[string]string {
 	return ck
 }
 
-// Like a track through YouTube Music's own web API (same as the like button),
-// authorised by the profile cookies — no browser needed.
-func likeTrack(id string) error {
+// Rate a track through YouTube Music's own web API (same as the like/dislike
+// buttons), authorised by the profile cookies — no browser needed.
+// action: "like", "dislike" or "removelike".
+func rateTrack(id, action string) error {
 	ck := readCookies()
 	if ck["SAPISID"] == "" {
 		return fmt.Errorf("no login cookies: open the browser window and sign in")
@@ -69,7 +70,7 @@ func likeTrack(id string) error {
 			"clientName": "WEB_REMIX", "clientVersion": "1.20251201.01.00", "hl": "en"}},
 		"target": map[string]any{"videoId": id},
 	})
-	req, _ := http.NewRequest("POST", ytmOrigin+"/youtubei/v1/like/like?prettyPrint=false", bytes.NewReader(body))
+	req, _ := http.NewRequest("POST", ytmOrigin+"/youtubei/v1/like/"+action+"?prettyPrint=false", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", auth)
 	req.Header.Set("X-Origin", ytmOrigin)
@@ -95,6 +96,32 @@ func playSound(name string) {
 	}
 }
 
+func (a *app) currentID() string {
+	if st, ok := a.mpvState(); ok {
+		return st.ID
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.last.ID
+}
+
+// Dislike what is playing, then skip to the next track (like the site does).
+func (a *app) dislikeCurrent() {
+	id := a.currentID()
+	if id == "" {
+		playSound("dialog-error")
+		return
+	}
+	if err := rateTrack(id, "dislike"); err != nil {
+		log.Printf("dislike %s: %v", id, err)
+		playSound("dialog-error")
+		return
+	}
+	log.Printf("disliked %s", id)
+	playSound("complete")
+	commands["next"]()
+}
+
 // Like whatever is playing now (mpv or browser) and confirm with a sound.
 func (a *app) likeCurrent() {
 	id := ""
@@ -109,7 +136,7 @@ func (a *app) likeCurrent() {
 		playSound("dialog-error")
 		return
 	}
-	if err := likeTrack(id); err != nil {
+	if err := rateTrack(id, "like"); err != nil {
 		log.Printf("like %s: %v", id, err)
 		playSound("dialog-error")
 		return

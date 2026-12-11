@@ -58,7 +58,7 @@ type app struct {
 	last    track
 	seekTo  *track // apply this position once the browser player is ready
 
-	mTitle, mOpen, mPause, mNext, mPrev, mLike, mAds, mQuit *systray.MenuItem
+	mTitle, mOpen, mPause, mNext, mPrev, mLike, mDislike, mAds, mQuit *systray.MenuItem
 }
 
 var A = &app{}
@@ -79,11 +79,24 @@ func main() {
 		log.SetOutput(lf)
 	}
 
-	// Single instance: a second launch just opens the browser window.
+	// Single instance. "ytm-tray <command>" sends the command to the running
+	// tray (for global hotkeys); a plain second launch opens the browser.
+	cmdName := "open"
+	if len(os.Args) > 1 {
+		cmdName = os.Args[1]
+		if _, ok := commands[cmdName]; !ok {
+			fmt.Fprintf(os.Stderr, "usage: ytm-tray [%s]\n", strings.Join(commandNames(), "|"))
+			os.Exit(2)
+		}
+	}
 	if c, err := net.Dial("unix", appSock); err == nil {
-		c.Write([]byte("open\n"))
+		c.Write([]byte(cmdName + "\n"))
 		c.Close()
 		return
+	}
+	if cmdName != "open" {
+		fmt.Fprintln(os.Stderr, "ytm-tray is not running")
+		os.Exit(1)
 	}
 	os.Remove(appSock)
 	if l, err := net.Listen("unix", appSock); err == nil {
@@ -93,8 +106,11 @@ func main() {
 				if err != nil {
 					return
 				}
+				line, _ := bufio.NewReader(c).ReadString('\n')
 				c.Close()
-				go A.openBrowser()
+				if f, ok := commands[strings.TrimSpace(line)]; ok {
+					go f()
+				}
 			}
 		}()
 	}
@@ -113,6 +129,7 @@ func onReady() {
 	systray.SetTitle("YouTube Music")
 	systray.SetTooltip("YouTube Music")
 	systray.SetOnTapped(func() { go A.openBrowser() })
+	go registerHotkeys()
 
 	A.mTitle = systray.AddMenuItem(tr("Nothing playing", "Ничего не играет"), "")
 	A.mTitle.Disable()
@@ -122,6 +139,7 @@ func onReady() {
 	A.mNext = systray.AddMenuItem(tr("Next", "Следующий"), "")
 	A.mPrev = systray.AddMenuItem(tr("Previous", "Предыдущий"), "")
 	A.mLike = systray.AddMenuItem(tr("❤ Like", "❤ Лайк"), tr("Like the current track (or press pause 10 times in 10 s)", "Лайк текущему треку (или 10 нажатий паузы за 10 с)"))
+	A.mDislike = systray.AddMenuItem(tr("👎 Dislike and skip", "👎 Дизлайк и дальше"), tr("Dislike the current track and play the next one", "Дизлайк текущему треку и следующий трек"))
 	systray.AddSeparator()
 	A.mAds = systray.AddMenuItemCheckbox(tr("Skip ads", "Автопропуск рекламы"), tr("Mute and skip ads in the browser window", "Глушить и проматывать рекламу в окне"), loadSettings().AdSkip)
 	A.mQuit = systray.AddMenuItem(tr("Quit", "Выход"), "")
@@ -132,13 +150,15 @@ func onReady() {
 			case <-A.mOpen.ClickedCh:
 				go A.openBrowser()
 			case <-A.mPause.ClickedCh:
-				A.control("cycle", "pause", `movie_player.getPlayerState()==1?movie_player.pauseVideo():movie_player.playVideo()`)
+				commands["toggle"]()
 			case <-A.mNext.ClickedCh:
-				A.control("playlist-next", "", `movie_player.nextVideo()`)
+				commands["next"]()
 			case <-A.mPrev.ClickedCh:
-				A.control("playlist-prev", "", `movie_player.previousVideo()`)
+				commands["prev"]()
 			case <-A.mLike.ClickedCh:
 				go A.likeCurrent()
+			case <-A.mDislike.ClickedCh:
+				go A.dislikeCurrent()
 			case <-A.mAds.ClickedCh:
 				if A.mAds.Checked() {
 					A.mAds.Uncheck()
@@ -555,6 +575,7 @@ type session struct {
 
 	resetStart bool     // set "start" back to none after the first file loads
 	files      []string // local file per mpv playlist index ("" = deleted)
+	skipNext   bool     // "next" pressed before the next file was ready
 }
 
 const ahead = 2 // tracks downloaded in advance
@@ -699,8 +720,15 @@ func (a *app) downloader(ss *session, first track) {
 		ss.mu.Lock()
 		ss.dl++
 		ss.files = append(ss.files, path)
+		skip := ss.skipNext && ss.dl-1 > ss.pos
+		if skip {
+			ss.skipNext = false
+		}
 		ss.mu.Unlock()
 		log.Printf("ready %s in %.1fs: %s", id, time.Since(t0).Seconds(), title)
+		if skip {
+			mpvSend("playlist-next")
+		}
 	}
 }
 
@@ -1066,6 +1094,25 @@ func (a *app) control(mpvCmd, mpvArg, browserJS string) {
 	}
 }
 
+// Next track; in mpv, if it is not downloaded yet, skip as soon as it is.
+func (a *app) next() {
+	a.mu.Lock()
+	ss := a.sess
+	a.mu.Unlock()
+	if ss != nil {
+		ss.mu.Lock()
+		atEnd := ss.pos >= ss.dl-1
+		if atEnd {
+			ss.skipNext = true
+		}
+		ss.mu.Unlock()
+		if atEnd {
+			return
+		}
+	}
+	a.control("playlist-next", "", `movie_player.nextVideo()`)
+}
+
 func (a *app) setTitle(s string) {
 	if A.mTitle == nil {
 		return
@@ -1108,4 +1155,24 @@ func makeIcon() []byte {
 	var b bytes.Buffer
 	png.Encode(&b, img)
 	return b.Bytes()
+}
+
+// Commands accepted from "ytm-tray <command>" (bind them to global hotkeys).
+var commands map[string]func()
+
+func init() {
+	commands = map[string]func(){
+		"open": func() { A.openBrowser() },
+		"toggle": func() {
+			A.control("cycle", "pause", `movie_player.getPlayerState()==1?movie_player.pauseVideo():movie_player.playVideo()`)
+		},
+		"next":    func() { A.next() },
+		"prev":    func() { A.control("playlist-prev", "", `movie_player.previousVideo()`) },
+		"like":    func() { A.likeCurrent() },
+		"dislike": func() { A.dislikeCurrent() },
+	}
+}
+
+func commandNames() []string {
+	return []string{"open", "toggle", "next", "prev", "like", "dislike"}
 }

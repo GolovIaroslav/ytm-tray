@@ -40,10 +40,27 @@ Desktop wrappers for YouTube Music are usually built on Electron, so a full Chro
 
 - Tray menu: open browser, play/pause, next, previous, like, quit.
 - **Like without opening anything:** the "❤ Like" menu item, or press play/pause **10 times within 10 seconds** (works with headphone buttons). A sound confirms success; a different sound means it failed. Liking an already liked track keeps it liked.
+- **Dislike and skip:** the "👎 Dislike and skip" menu item, or **Ctrl + Media Next** on KDE Plasma. Media Next alone still just skips.
 - Media keys and the desktop media widget work through MPRIS (needs `mpv-mpris`).
 - Optional ad muting and skipping inside the browser window ("Skip ads", on by default). Background playback has no ads at all, because only the track itself is downloaded.
 - Menu in English or Russian, following the system locale (override with `YTM_LANG=ru` or `YTM_LANG=en`).
 - Single instance: launching it again just opens the browser window.
+
+## Hotkeys and commands
+
+On KDE Plasma the tray registers its actions as global shortcuts. Change them in System Settings → Keyboard → Shortcuts → "YouTube Music (ytm-tray)":
+
+| Action | Default |
+|---|---|
+| Dislike and skip | Ctrl + Media Next |
+| Like | not set |
+| Open browser | not set |
+
+On other desktops, bind a key to a command in your desktop's settings. The running tray accepts:
+
+```bash
+ytm-tray dislike   # also: like, next, prev, toggle, open
+```
 
 ## Requirements
 
