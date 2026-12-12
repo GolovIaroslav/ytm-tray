@@ -39,7 +39,7 @@ Desktop wrappers for YouTube Music are usually built on Electron, so a full Chro
 ## Features
 
 - Tray menu: open browser, play/pause, next, previous, like, quit.
-- **Like without opening anything:** the "❤ Like" menu item, or press play/pause **4 times within 10 seconds** (works with headphone buttons). A sound confirms success; a different sound means it failed. Liking an already liked track keeps it liked.
+- **Like without opening anything:** the "❤ Like" menu item, or **pause and resume 4 times within 10 seconds** (8 presses of play/pause) (works with headphone buttons). A sound confirms success; a different sound means it failed. Liking an already liked track keeps it liked.
 - **Dislike and skip:** the "👎 Dislike and skip" menu item, or **Ctrl + Media Next** on KDE Plasma. Media Next alone still just skips.
 - Media keys and the desktop media widget work through MPRIS (needs `mpv-mpris`).
 - Optional ad muting and skipping inside the browser window ("Skip ads", on by default). Background playback has no ads at all, because only the track itself is downloaded.

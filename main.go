@@ -138,7 +138,7 @@ func onReady() {
 	A.mPause = systray.AddMenuItem(tr("Play / pause", "Пауза / играть"), "")
 	A.mNext = systray.AddMenuItem(tr("Next", "Следующий"), "")
 	A.mPrev = systray.AddMenuItem(tr("Previous", "Предыдущий"), "")
-	A.mLike = systray.AddMenuItem(tr("❤ Like", "❤ Лайк"), tr("Like the current track (or press pause 4 times in 10 s)", "Лайк текущему треку (или 4 нажатия паузы за 10 с)"))
+	A.mLike = systray.AddMenuItem(tr("❤ Like", "❤ Лайк"), tr("Like the current track (or pause and resume 4 times in 10 s)", "Лайк текущему треку (или 4 раза пауза-плей за 10 с)"))
 	A.mDislike = systray.AddMenuItem(tr("👎 Dislike and skip", "👎 Дизлайк и дальше"), tr("Dislike the current track and play the next one", "Дизлайк текущему треку и следующий трек"))
 	systray.AddSeparator()
 	A.mAds = systray.AddMenuItemCheckbox(tr("Skip ads", "Автопропуск рекламы"), tr("Mute and skip ads in the browser window", "Глушить и проматывать рекламу в окне"), loadSettings().AdSkip)
@@ -879,7 +879,7 @@ func (a *app) stopMpv() {
 }
 
 const (
-	likeGesture = 4                // pause/play presses...
+	likeGesture = 8                // pause/play toggles (4 pauses + 4 resumes)...
 	likeWindow  = 10 * time.Second // ...within this time
 )
 
